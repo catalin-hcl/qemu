@@ -64,6 +64,11 @@ struct TMP105State {
      * looking for T_high, true when looking for T_low.
      */
     bool detect_falling;
+    /*
+     * Set by reset on models with @power_up_temp_invalid: the next read of
+     * the temperature register returns 8000h instead of the temperature.
+     */
+    bool temp_unread;
 };
 
 /*
@@ -77,6 +82,8 @@ struct TMP105State {
  * @fixed_res: converter resolution field pinned by the device, or -1 when it is
  * software-selectable.
  * @limit_lsb_mask: low-byte mask applied to the T_LOW/T_HIGH limit registers.
+ * @power_up_temp_invalid: the first read of the temperature register after
+ * reset returns 8000h; later reads return the temperature.
  */
 struct TMP105Class {
     I2CSlaveClass parent_class;
@@ -85,6 +92,7 @@ struct TMP105Class {
     int8_t fixed_res;
     uint8_t limit_lsb_mask;
     bool tm_change_clears_alert;
+    bool power_up_temp_invalid;
 };
 
 FIELD(CONFIG, SHUTDOWN_MODE,        0, 1)
@@ -188,6 +196,12 @@ static void tmp105_read(TMP105State *s)
 
     switch (s->pointer & 3) {
     case TMP105_REG_TEMPERATURE:
+        if (s->temp_unread) {
+            s->temp_unread = false;
+            s->buf[s->len++] = 0x80;
+            s->buf[s->len++] = 0x00;
+            break;
+        }
         res = tc->fixed_res >= 0 ? tc->fixed_res :
               FIELD_EX8(s->config, CONFIG, CONVERTER_RESOLUTION);
         s->buf[s->len++] = (((uint16_t) s->temperature) >> 8);
@@ -305,6 +319,18 @@ static int tmp105_event(I2CSlave *i2c, enum i2c_event event)
     return 0;
 }
 
+static int tmp105_pre_load(void *opaque)
+{
+    TMP105State *s = opaque;
+
+    /*
+     * Without the temp-unread subsection, the source had already read Temp
+     * (or predates the flag): later reads return the temperature.
+     */
+    s->temp_unread = false;
+    return 0;
+}
+
 static int tmp105_post_load(void *opaque, int version_id)
 {
     TMP105State *s = opaque;
@@ -357,10 +383,29 @@ static const VMStateDescription vmstate_tmp105_fault_count = {
     }
 };
 
+static bool temp_unread_needed(void *opaque)
+{
+    const TMP105State *s = opaque;
+
+    return s->temp_unread;
+}
+
+static const VMStateDescription vmstate_tmp105_temp_unread = {
+    .name = "TMP105/temp-unread",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = temp_unread_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(temp_unread, TMP105State),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_tmp105 = {
     .name = "TMP105",
     .version_id = 0,
     .minimum_version_id = 0,
+    .pre_load = tmp105_pre_load,
     .post_load = tmp105_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(len, TMP105State),
@@ -376,6 +421,7 @@ static const VMStateDescription vmstate_tmp105 = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_tmp105_detect_falling,
         &vmstate_tmp105_fault_count,
+        &vmstate_tmp105_temp_unread,
         NULL
     }
 };
@@ -392,6 +438,7 @@ static void tmp105_reset_hold(Object *obj, ResetType type)
     s->fault_count = 0;
     s->alarm = 0;
     s->detect_falling = false;
+    s->temp_unread = tc->power_up_temp_invalid;
 
     s->limit[0] = 0x4b00; /* T_LOW, 75 degrees C */
     s->limit[1] = 0x5000; /* T_HIGH, 80 degrees C */
@@ -448,6 +495,7 @@ static void tmp105_class_init(ObjectClass *klass, const void *data)
     tc->fixed_res = -1;
     tc->limit_lsb_mask = 0xf0;
     tc->tm_change_clears_alert = false;
+    tc->power_up_temp_invalid = false;
 }
 
 static void tmp175_class_init(ObjectClass *klass, const void *data)
@@ -459,6 +507,7 @@ static void tmp175_class_init(ObjectClass *klass, const void *data)
     tc->fixed_res = -1;
     tc->limit_lsb_mask = 0xf0;
     tc->tm_change_clears_alert = false;
+    tc->power_up_temp_invalid = false;
 }
 
 static void tmp75_class_init(ObjectClass *klass, const void *data)
@@ -470,6 +519,7 @@ static void tmp75_class_init(ObjectClass *klass, const void *data)
     tc->fixed_res = -1;
     tc->limit_lsb_mask = 0xf0;
     tc->tm_change_clears_alert = true;
+    tc->power_up_temp_invalid = false;
 }
 
 static void lm75b_class_init(ObjectClass *klass, const void *data)
@@ -481,6 +531,7 @@ static void lm75b_class_init(ObjectClass *klass, const void *data)
     tc->fixed_res = 2;
     tc->limit_lsb_mask = 0x80;
     tc->tm_change_clears_alert = false;
+    tc->power_up_temp_invalid = true;
 }
 
 static const TypeInfo tmp105_types[] = {
