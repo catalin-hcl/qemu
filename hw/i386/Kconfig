@@ -108,6 +108,9 @@ config Q35
     imply VMPORT
     imply VMMOUSE
     imply IOMMUFD
+    # User-pluggable I2C temperature sensors (tmp105, tmp75, tmp175, lm75b)
+    # for the ICH9 SMBus
+    imply TMP105
     select PC_PCI
     select PC_ACPI
     select PCI_EXPRESS_Q35
