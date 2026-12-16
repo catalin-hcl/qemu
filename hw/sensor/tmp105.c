@@ -79,6 +79,10 @@ struct TMP105State {
     /* Test hooks (test infrastructure, lm75b only): see lm75b_test_*() */
     bool test_hooks;
     bool nack_armed;
+    bool in_transaction;
+    uint32_t transaction_count;
+    uint32_t event_count;
+    uint16_t event_log[LM75B_EVENT_LOG_LEN];
 };
 
 /*
@@ -261,12 +265,88 @@ LM75BTestStatus lm75b_test_arm_nack(DeviceState *dev)
     return LM75B_TEST_OK;
 }
 
+/* Clear the completed-transaction counter and the event log. */
+LM75BTestStatus lm75b_test_clear_log(DeviceState *dev)
+{
+    TMP105State *s = TMP105(dev);
+
+    if (!s->test_hooks) {
+        return LM75B_TEST_REFUSED;
+    }
+
+    s->transaction_count = 0;
+    s->event_count = 0;
+    return LM75B_TEST_OK;
+}
+
+LM75BTestStatus lm75b_test_get_transaction_count(DeviceState *dev,
+                                                 uint32_t *count)
+{
+    TMP105State *s = TMP105(dev);
+
+    if (!s->test_hooks) {
+        *count = 0;
+        return LM75B_TEST_REFUSED;
+    }
+
+    *count = s->transaction_count;
+    return LM75B_TEST_OK;
+}
+
+LM75BTestStatus lm75b_test_get_event_count(DeviceState *dev, uint32_t *count)
+{
+    TMP105State *s = TMP105(dev);
+
+    if (!s->test_hooks) {
+        *count = 0;
+        return LM75B_TEST_REFUSED;
+    }
+
+    *count = s->event_count;
+    return LM75B_TEST_OK;
+}
+
+LM75BTestStatus lm75b_test_get_event(DeviceState *dev, uint32_t index,
+                                     uint16_t *event)
+{
+    TMP105State *s = TMP105(dev);
+
+    *event = 0;
+    if (!s->test_hooks) {
+        return LM75B_TEST_REFUSED;
+    }
+    if (index >= MIN(s->event_count, LM75B_EVENT_LOG_LEN)) {
+        return LM75B_TEST_INVALID;
+    }
+
+    *event = s->event_log[index];
+    return LM75B_TEST_OK;
+}
+
+static void tmp105_test_log(TMP105State *s, uint8_t type, uint8_t data)
+{
+    if (s->event_count < LM75B_EVENT_LOG_LEN) {
+        s->event_log[s->event_count] = (type << 8) | data;
+    }
+    if (s->event_count < UINT32_MAX) {
+        s->event_count++;
+    }
+}
+
 /*
  * Observe a bus event on a sensor with test hooks enabled. Returns true when
  * the address phase must not be acknowledged.
+ *
+ * A transaction runs from the first acknowledged START to the FINISH (STOP);
+ * a repeated START belongs to it. Its first START clears the event log, and
+ * its FINISH counts it as completed. A NACKed address phase is not logged; if
+ * it was the first one, the transaction never started and the FINISH that
+ * follows it is ignored.
  */
 static bool tmp105_test_event(TMP105State *s, enum i2c_event event)
 {
+    uint8_t address_byte = s->parent_obj.address << 1;
+
     switch (event) {
     case I2C_START_SEND:
     case I2C_START_RECV:
@@ -275,8 +355,25 @@ static bool tmp105_test_event(TMP105State *s, enum i2c_event event)
             trace_tmp105_test_nack(s->parent_obj.address);
             return true;
         }
+        if (!s->in_transaction) {
+            s->in_transaction = true;
+            s->event_count = 0;
+        }
+        if (event == I2C_START_RECV) {
+            tmp105_test_log(s, LM75B_EVENT_START_RECV, address_byte | 1);
+        } else {
+            tmp105_test_log(s, LM75B_EVENT_START_SEND, address_byte);
+        }
+        break;
+    case I2C_FINISH:
+        if (s->in_transaction) {
+            tmp105_test_log(s, LM75B_EVENT_FINISH, 0);
+            s->in_transaction = false;
+            s->transaction_count++;
+        }
         break;
     default:
+        /* The master's NACK of the last byte read is not recorded. */
         break;
     }
     return false;
@@ -383,17 +480,27 @@ static void tmp105_write(TMP105State *s)
 static uint8_t tmp105_rx(I2CSlave *i2c)
 {
     TMP105State *s = TMP105(i2c);
+    uint8_t data;
 
     if (s->len < 2) {
-        return s->buf[s->len++];
+        data = s->buf[s->len++];
     } else {
-        return 0xff;
+        data = 0xff;
     }
+
+    if (s->test_hooks) {
+        tmp105_test_log(s, LM75B_EVENT_SLAVE_DATA, data);
+    }
+    return data;
 }
 
 static int tmp105_tx(I2CSlave *i2c, uint8_t data)
 {
     TMP105State *s = TMP105(i2c);
+
+    if (s->test_hooks) {
+        tmp105_test_log(s, LM75B_EVENT_MASTER_DATA, data);
+    }
 
     if (s->len == 0) {
         s->pointer = data;
@@ -553,6 +660,10 @@ static const VMStateDescription vmstate_tmp105_test_hooks = {
     .needed = test_hooks_needed,
     .fields = (const VMStateField[]) {
         VMSTATE_BOOL(nack_armed, TMP105State),
+        VMSTATE_BOOL(in_transaction, TMP105State),
+        VMSTATE_UINT32(transaction_count, TMP105State),
+        VMSTATE_UINT32(event_count, TMP105State),
+        VMSTATE_UINT16_ARRAY(event_log, TMP105State, LM75B_EVENT_LOG_LEN),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -599,6 +710,10 @@ static void tmp105_reset_hold(Object *obj, ResetType type)
     s->detect_falling = false;
     s->temp_unread = tc->power_up_temp_invalid;
     s->nack_armed = false;
+    s->in_transaction = false;
+    s->transaction_count = 0;
+    s->event_count = 0;
+    memset(s->event_log, 0, sizeof(s->event_log));
 
     s->limit[0] = 0x4b00; /* T_LOW, 75 degrees C */
     s->limit[1] = 0x5000; /* T_HIGH, 80 degrees C */

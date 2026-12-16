@@ -42,4 +42,25 @@ LM75BTestStatus lm75b_test_set_temperature(DeviceState *dev,
                                            int64_t millicelsius);
 LM75BTestStatus lm75b_test_arm_nack(DeviceState *dev);
 
+/*
+ * Transaction counter and event log. The log holds the events of the last
+ * transaction addressed to the sensor (the one in progress, if any); only
+ * its first LM75B_EVENT_LOG_LEN events are kept, but all are counted.
+ * An event is (type << 8) | data byte.
+ */
+#define LM75B_EVENT_LOG_LEN         32
+
+#define LM75B_EVENT_START_SEND      0x01  /* data: address byte, R/W = 0 */
+#define LM75B_EVENT_START_RECV      0x02  /* data: address byte, R/W = 1 */
+#define LM75B_EVENT_MASTER_DATA     0x03  /* data: byte sent by the master */
+#define LM75B_EVENT_SLAVE_DATA      0x04  /* data: byte sent by the sensor */
+#define LM75B_EVENT_FINISH          0x05  /* STOP; data: 0 */
+
+LM75BTestStatus lm75b_test_clear_log(DeviceState *dev);
+LM75BTestStatus lm75b_test_get_transaction_count(DeviceState *dev,
+                                                 uint32_t *count);
+LM75BTestStatus lm75b_test_get_event_count(DeviceState *dev, uint32_t *count);
+LM75BTestStatus lm75b_test_get_event(DeviceState *dev, uint32_t index,
+                                     uint16_t *event);
+
 #endif
