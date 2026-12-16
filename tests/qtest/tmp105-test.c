@@ -384,9 +384,49 @@ static void test_lm75b_resolution(void *obj, void *data,
     i2c_set8(i2cdev, TMP105_REG_CONFIG, 0x60);
     g_assert_cmphex(i2c_get8(i2cdev, TMP105_REG_CONFIG), ==, 0x00);
 
+    /* The first read after reset returns 8000h (see test_lm75b_first_read) */
+    g_assert_cmphex(i2c_get16(i2cdev, TMP105_REG_TEMPERATURE), ==, 0x8000);
+
     qmp_tmp105_set_temperature(LM75B_TEST_ID, 20938);
     value = i2c_get16(i2cdev, TMP105_REG_TEMPERATURE);
     g_assert_cmphex(value, ==, 0x14e0);
+}
+
+/*
+ * The first read of the LM75B temperature register after reset returns 8000h;
+ * later reads return the temperature.
+ */
+static void test_lm75b_first_read(void *obj, void *data,
+                                  QGuestAllocator *alloc)
+{
+    QI2CDevice *i2cdev = (QI2CDevice *)obj;
+
+    qmp_tmp105_set_temperature(LM75B_TEST_ID, 25000);
+    g_assert_cmphex(i2c_get16(i2cdev, TMP105_REG_TEMPERATURE), ==, 0x8000);
+    g_assert_cmphex(i2c_get16(i2cdev, TMP105_REG_TEMPERATURE), ==, 0x1900);
+}
+
+/*
+ * The LM75B does not convert in shutdown: the temperature register keeps its
+ * value until shutdown is left, while the registers stay accessible.
+ */
+static void test_lm75b_shutdown_holds_temp(void *obj, void *data,
+                                           QGuestAllocator *alloc)
+{
+    QI2CDevice *i2cdev = (QI2CDevice *)obj;
+
+    qmp_tmp105_set_temperature(LM75B_TEST_ID, 25000);
+    g_assert_cmphex(i2c_get16(i2cdev, TMP105_REG_TEMPERATURE), ==, 0x8000);
+    g_assert_cmphex(i2c_get16(i2cdev, TMP105_REG_TEMPERATURE), ==, 0x1900);
+
+    i2c_set8(i2cdev, TMP105_REG_CONFIG, TMP105_CONFIG_SD);
+    qmp_tmp105_set_temperature(LM75B_TEST_ID, 30000);
+    g_assert_cmpuint(qmp_tmp105_get_temperature(LM75B_TEST_ID), ==, 30000);
+    g_assert_cmphex(i2c_get16(i2cdev, TMP105_REG_TEMPERATURE), ==, 0x1900);
+    g_assert_cmphex(i2c_get8(i2cdev, TMP105_REG_CONFIG), ==, TMP105_CONFIG_SD);
+
+    i2c_set8(i2cdev, TMP105_REG_CONFIG, 0);
+    g_assert_cmphex(i2c_get16(i2cdev, TMP105_REG_TEMPERATURE), ==, 0x1e00);
 }
 
 /* The LM75B set-point registers store only 9 bits. */
@@ -475,5 +515,8 @@ static void tmp105_register_nodes(void)
     qos_add_test("limits", "lm75b", test_lm75b_limits, NULL);
     qos_add_test("shutdown-clears-alert", "lm75b",
                  test_lm75b_shutdown_clears_alert, NULL);
+    qos_add_test("first-read", "lm75b", test_lm75b_first_read, NULL);
+    qos_add_test("shutdown-holds-temp", "lm75b",
+                 test_lm75b_shutdown_holds_temp, NULL);
 }
 libqos_init(tmp105_register_nodes);
