@@ -7,6 +7,7 @@
  * must have been created with test-hooks=on for any request to be accepted:
  *
  *   +00h COMMAND            W   1: set the simulated temperature to ARGUMENT
+ *                               2: arm a forced NACK of the next address phase
  *   +04h ARGUMENT           RW  signed, in millidegrees Celsius (command 1)
  *   +08h STATUS             R   result of the last COMMAND write:
  *                               0 accepted, 1 refused (test-hooks is off),
@@ -41,6 +42,7 @@ REG32(STATUS,               0x08)
 #define LM75B_TESTCTL_IOSIZE    0x20
 
 #define LM75B_TESTCTL_CMD_SET_TEMPERATURE   1
+#define LM75B_TESTCTL_CMD_ARM_NACK          2
 
 struct LM75BTestCtlState {
     ISADevice parent_obj;
@@ -59,6 +61,9 @@ static void lm75b_testctl_command(LM75BTestCtlState *s, uint32_t command)
     case LM75B_TESTCTL_CMD_SET_TEMPERATURE:
         s->status = lm75b_test_set_temperature(s->sensor,
                                                (int32_t)s->argument);
+        break;
+    case LM75B_TESTCTL_CMD_ARM_NACK:
+        s->status = lm75b_test_arm_nack(s->sensor);
         break;
     default:
         qemu_log_mask(LOG_GUEST_ERROR, "%s: unknown command %" PRIu32 "\n",

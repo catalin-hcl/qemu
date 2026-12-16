@@ -13,6 +13,7 @@ tmp105_read(uint8_t dev, uint8_t addr) "device: 0x%02x, addr: 0x%02x"
 tmp105_write(uint8_t dev, uint8_t addr) "device: 0x%02x, addr 0x%02x"
 tmp105_write_shutdown(uint8_t dev) "device: 0x%02x"
 tmp105_test_set_temperature(uint8_t dev, int64_t millicelsius) "device: 0x%02x, temperature: %" PRId64 " m-degC"
+tmp105_test_nack(uint8_t dev) "device: 0x%02x"
 
 # lm75b_testctl.c
 lm75b_testctl_read(uint64_t addr, uint32_t value) "addr 0x%02" PRIx64 " value 0x%08" PRIx32

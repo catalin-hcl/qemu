@@ -78,6 +78,7 @@ struct TMP105State {
 
     /* Test hooks (test infrastructure, lm75b only): see lm75b_test_*() */
     bool test_hooks;
+    bool nack_armed;
 };
 
 /*
@@ -247,6 +248,40 @@ LM75BTestStatus lm75b_test_set_temperature(DeviceState *dev,
     return LM75B_TEST_OK;
 }
 
+/* Do not acknowledge the next address phase addressed to the sensor. */
+LM75BTestStatus lm75b_test_arm_nack(DeviceState *dev)
+{
+    TMP105State *s = TMP105(dev);
+
+    if (!s->test_hooks) {
+        return LM75B_TEST_REFUSED;
+    }
+
+    s->nack_armed = true;
+    return LM75B_TEST_OK;
+}
+
+/*
+ * Observe a bus event on a sensor with test hooks enabled. Returns true when
+ * the address phase must not be acknowledged.
+ */
+static bool tmp105_test_event(TMP105State *s, enum i2c_event event)
+{
+    switch (event) {
+    case I2C_START_SEND:
+    case I2C_START_RECV:
+        if (s->nack_armed) {
+            s->nack_armed = false;
+            trace_tmp105_test_nack(s->parent_obj.address);
+            return true;
+        }
+        break;
+    default:
+        break;
+    }
+    return false;
+}
+
 static void tmp105_read(TMP105State *s)
 {
     const TMP105Class *tc = TMP105_GET_CLASS(s);
@@ -378,6 +413,10 @@ static int tmp105_event(I2CSlave *i2c, enum i2c_event event)
 {
     TMP105State *s = TMP105(i2c);
 
+    if (s->test_hooks && tmp105_test_event(s, event)) {
+        return -1;
+    }
+
     if (event == I2C_START_RECV) {
         tmp105_read(s);
     }
@@ -500,6 +539,24 @@ static const VMStateDescription vmstate_tmp105_temp_reg = {
     }
 };
 
+static bool test_hooks_needed(void *opaque)
+{
+    const TMP105State *s = opaque;
+
+    return s->test_hooks;
+}
+
+static const VMStateDescription vmstate_tmp105_test_hooks = {
+    .name = "TMP105/test-hooks",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = test_hooks_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(nack_armed, TMP105State),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_tmp105 = {
     .name = "TMP105",
     .version_id = 0,
@@ -522,6 +579,7 @@ static const VMStateDescription vmstate_tmp105 = {
         &vmstate_tmp105_fault_count,
         &vmstate_tmp105_temp_unread,
         &vmstate_tmp105_temp_reg,
+        &vmstate_tmp105_test_hooks,
         NULL
     }
 };
@@ -540,6 +598,7 @@ static void tmp105_reset_hold(Object *obj, ResetType type)
     s->alarm = 0;
     s->detect_falling = false;
     s->temp_unread = tc->power_up_temp_invalid;
+    s->nack_armed = false;
 
     s->limit[0] = 0x4b00; /* T_LOW, 75 degrees C */
     s->limit[1] = 0x5000; /* T_HIGH, 80 degrees C */

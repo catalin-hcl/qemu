@@ -40,5 +40,6 @@ typedef enum LM75BTestStatus {
 
 LM75BTestStatus lm75b_test_set_temperature(DeviceState *dev,
                                            int64_t millicelsius);
+LM75BTestStatus lm75b_test_arm_nack(DeviceState *dev);
 
 #endif
