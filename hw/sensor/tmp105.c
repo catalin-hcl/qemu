@@ -52,7 +52,10 @@ struct TMP105State {
 
     uint8_t pointer;
     uint8_t config;
+    /* Simulated temperature, set through the "temperature" property */
     int16_t temperature;
+    /* Temperature register: the result of the last conversion */
+    int16_t temp_reg;
     int16_t limit[2];
     uint8_t faults;
     uint8_t fault_count;
@@ -69,6 +72,8 @@ struct TMP105State {
      * the temperature register returns 8000h instead of the temperature.
      */
     bool temp_unread;
+    /* Migration only: the temp-reg subsection was received */
+    bool temp_reg_loaded;
 };
 
 /*
@@ -84,6 +89,8 @@ struct TMP105State {
  * @limit_lsb_mask: low-byte mask applied to the T_LOW/T_HIGH limit registers.
  * @power_up_temp_invalid: the first read of the temperature register after
  * reset returns 8000h; later reads return the temperature.
+ * @shutdown_holds_temp: no conversion takes place in shutdown, so the
+ * temperature register keeps its value until shutdown is left.
  */
 struct TMP105Class {
     I2CSlaveClass parent_class;
@@ -93,6 +100,7 @@ struct TMP105Class {
     uint8_t limit_lsb_mask;
     bool tm_change_clears_alert;
     bool power_up_temp_invalid;
+    bool shutdown_holds_temp;
 };
 
 FIELD(CONFIG, SHUTDOWN_MODE,        0, 1)
@@ -105,6 +113,21 @@ FIELD(CONFIG, ONE_SHOT,             7, 1)
 static void tmp105_interrupt_update(TMP105State *s)
 {
     qemu_set_irq(s->pin, s->alarm ^ FIELD_EX8(~s->config, CONFIG, POLARITY));
+}
+
+/*
+ * Copy the simulated temperature into the temperature register, as a
+ * completed conversion does.
+ */
+static void tmp105_convert(TMP105State *s, bool one_shot)
+{
+    const TMP105Class *tc = TMP105_GET_CLASS(s);
+
+    if (tc->shutdown_holds_temp &&
+        FIELD_EX8(s->config, CONFIG, SHUTDOWN_MODE) && !one_shot) {
+        return;
+    }
+    s->temp_reg = s->temperature;
 }
 
 static void tmp105_alarm_update(TMP105State *s, bool one_shot)
@@ -179,6 +202,7 @@ static void tmp105_set_temperature(Object *obj, Visitor *v, const char *name,
 
     s->temperature = (int16_t) (temp * 256 / 1000);
 
+    tmp105_convert(s, false);
     tmp105_alarm_update(s, false);
 }
 
@@ -204,8 +228,8 @@ static void tmp105_read(TMP105State *s)
         }
         res = tc->fixed_res >= 0 ? tc->fixed_res :
               FIELD_EX8(s->config, CONFIG, CONVERTER_RESOLUTION);
-        s->buf[s->len++] = (((uint16_t) s->temperature) >> 8);
-        s->buf[s->len++] = (((uint16_t) s->temperature) >> 0) &
+        s->buf[s->len++] = (((uint16_t) s->temp_reg) >> 8);
+        s->buf[s->len++] = (((uint16_t) s->temp_reg) >> 0) &
                 (0xf0 << (3 - res));
         break;
 
@@ -258,8 +282,10 @@ static void tmp105_write(TMP105State *s)
         s->config = FIELD_DP8(config, CONFIG, ONE_SHOT, 0);
         s->faults = tc->faultq[FIELD_EX8(s->config, CONFIG, FAULT_QUEUE)];
         if (one_shot && FIELD_EX8(s->config, CONFIG, SHUTDOWN_MODE)) {
+            tmp105_convert(s, true);
             tmp105_alarm_update(s, true);
         } else if (waking) {
+            tmp105_convert(s, false);
             tmp105_alarm_update(s, false);
         } else {
             tmp105_interrupt_update(s);
@@ -328,6 +354,7 @@ static int tmp105_pre_load(void *opaque)
      * (or predates the flag): later reads return the temperature.
      */
     s->temp_unread = false;
+    s->temp_reg_loaded = false;
     return 0;
 }
 
@@ -337,6 +364,9 @@ static int tmp105_post_load(void *opaque, int version_id)
     const TMP105Class *tc = TMP105_GET_CLASS(s);
 
     s->faults = tc->faultq[FIELD_EX8(s->config, CONFIG, FAULT_QUEUE)];
+    if (!s->temp_reg_loaded) {
+        s->temp_reg = s->temperature;
+    }
 
     tmp105_interrupt_update(s);
     return 0;
@@ -401,6 +431,34 @@ static const VMStateDescription vmstate_tmp105_temp_unread = {
     }
 };
 
+static bool temp_reg_needed(void *opaque)
+{
+    const TMP105State *s = opaque;
+
+    /* Without the subsection, the register holds the simulated temperature */
+    return s->temp_reg != s->temperature;
+}
+
+static int temp_reg_post_load(void *opaque, int version_id)
+{
+    TMP105State *s = opaque;
+
+    s->temp_reg_loaded = true;
+    return 0;
+}
+
+static const VMStateDescription vmstate_tmp105_temp_reg = {
+    .name = "TMP105/temp-reg",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = temp_reg_needed,
+    .post_load = temp_reg_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_INT16(temp_reg, TMP105State),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_tmp105 = {
     .name = "TMP105",
     .version_id = 0,
@@ -422,6 +480,7 @@ static const VMStateDescription vmstate_tmp105 = {
         &vmstate_tmp105_detect_falling,
         &vmstate_tmp105_fault_count,
         &vmstate_tmp105_temp_unread,
+        &vmstate_tmp105_temp_reg,
         NULL
     }
 };
@@ -432,6 +491,7 @@ static void tmp105_reset_hold(Object *obj, ResetType type)
     const TMP105Class *tc = TMP105_GET_CLASS(s);
 
     s->temperature = 0;
+    s->temp_reg = 0;
     s->pointer = 0;
     s->config = 0;
     s->faults = tc->faultq[FIELD_EX8(s->config, CONFIG, FAULT_QUEUE)];
@@ -496,6 +556,7 @@ static void tmp105_class_init(ObjectClass *klass, const void *data)
     tc->limit_lsb_mask = 0xf0;
     tc->tm_change_clears_alert = false;
     tc->power_up_temp_invalid = false;
+    tc->shutdown_holds_temp = false;
 }
 
 static void tmp175_class_init(ObjectClass *klass, const void *data)
@@ -508,6 +569,7 @@ static void tmp175_class_init(ObjectClass *klass, const void *data)
     tc->limit_lsb_mask = 0xf0;
     tc->tm_change_clears_alert = false;
     tc->power_up_temp_invalid = false;
+    tc->shutdown_holds_temp = false;
 }
 
 static void tmp75_class_init(ObjectClass *klass, const void *data)
@@ -520,6 +582,7 @@ static void tmp75_class_init(ObjectClass *klass, const void *data)
     tc->limit_lsb_mask = 0xf0;
     tc->tm_change_clears_alert = true;
     tc->power_up_temp_invalid = false;
+    tc->shutdown_holds_temp = false;
 }
 
 static void lm75b_class_init(ObjectClass *klass, const void *data)
@@ -532,6 +595,7 @@ static void lm75b_class_init(ObjectClass *klass, const void *data)
     tc->limit_lsb_mask = 0x80;
     tc->tm_change_clears_alert = false;
     tc->power_up_temp_invalid = true;
+    tc->shutdown_holds_temp = true;
 }
 
 static const TypeInfo tmp105_types[] = {
