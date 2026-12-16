@@ -34,6 +34,7 @@
 #include "hw/sensor/tmp105.h"
 #include "hw/sensor/tmp105_regs.h"
 #include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
 #include "hw/core/registerfields.h"
 #include "hw/i2c/i2c.h"
 #include "migration/vmstate.h"
@@ -74,6 +75,9 @@ struct TMP105State {
     bool temp_unread;
     /* Migration only: the temp-reg subsection was received */
     bool temp_reg_loaded;
+
+    /* Test hooks (test infrastructure, lm75b only): see lm75b_test_*() */
+    bool test_hooks;
 };
 
 /*
@@ -181,6 +185,14 @@ static void tmp105_get_temperature(Object *obj, Visitor *v, const char *name,
     visit_type_int(v, name, &value, errp);
 }
 
+static void tmp105_update_temperature(TMP105State *s, int16_t temperature)
+{
+    s->temperature = temperature;
+
+    tmp105_convert(s, false);
+    tmp105_alarm_update(s, false);
+}
+
 /*
  * Units are 0.001 centigrades relative to 0 C.  s->temperature is 8.8
  * fixed point, so units are 1/256 centigrades.  A simple ratio will do.
@@ -200,10 +212,39 @@ static void tmp105_set_temperature(Object *obj, Visitor *v, const char *name,
         return;
     }
 
-    s->temperature = (int16_t) (temp * 256 / 1000);
+    tmp105_update_temperature(s, (int16_t) (temp * 256 / 1000));
+}
 
-    tmp105_convert(s, false);
-    tmp105_alarm_update(s, false);
+/*
+ * Test hooks (test infrastructure, not hardware behaviour).
+ *
+ * They are reached through the lm75b-testctl device and are active only on
+ * an lm75b created with test-hooks=on. Otherwise every request is refused
+ * and the model behaves exactly as without hooks.
+ */
+
+/*
+ * Strict counterpart of the "temperature" property: only temperatures the
+ * LM75B can report (-55 to +125 C in 0.125 C steps) are accepted; any other
+ * value is refused and the previous temperature is kept.
+ */
+LM75BTestStatus lm75b_test_set_temperature(DeviceState *dev,
+                                           int64_t millicelsius)
+{
+    TMP105State *s = TMP105(dev);
+
+    if (!s->test_hooks) {
+        return LM75B_TEST_REFUSED;
+    }
+    if (millicelsius < LM75B_TEST_TEMP_MIN ||
+        millicelsius > LM75B_TEST_TEMP_MAX ||
+        millicelsius % LM75B_TEST_TEMP_STEP) {
+        return LM75B_TEST_INVALID;
+    }
+
+    trace_tmp105_test_set_temperature(s->parent_obj.address, millicelsius);
+    tmp105_update_temperature(s, (int16_t) (millicelsius * 256 / 1000));
+    return LM75B_TEST_OK;
 }
 
 static void tmp105_read(TMP105State *s)
@@ -585,9 +626,16 @@ static void tmp75_class_init(ObjectClass *klass, const void *data)
     tc->shutdown_holds_temp = false;
 }
 
+static const Property lm75b_properties[] = {
+    DEFINE_PROP_BOOL("test-hooks", TMP105State, test_hooks, false),
+};
+
 static void lm75b_class_init(ObjectClass *klass, const void *data)
 {
+    DeviceClass *dc = DEVICE_CLASS(klass);
     TMP105Class *tc = TMP105_CLASS(klass);
+
+    device_class_set_props(dc, lm75b_properties);
 
     tc->faultq = tmp105_faultq[0];
     tc->config_wmask = 0x1f;

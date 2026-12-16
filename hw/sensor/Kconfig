@@ -7,6 +7,12 @@ config TMP105
     depends on I2C
     default y if I2C_DEVICES
 
+config LM75B_TESTCTL
+    # Test hooks of the lm75b sensor, reached through ISA I/O ports
+    bool
+    default y if TEST_DEVICES
+    depends on ISA_BUS && TMP105
+
 config TMP421
     bool
     depends on I2C

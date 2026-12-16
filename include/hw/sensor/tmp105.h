@@ -20,4 +20,25 @@
 #define TYPE_TMP75  "tmp75"
 #define TYPE_LM75B  "lm75b"
 
+/*
+ * Test hooks of the lm75b model (test infrastructure, not hardware).
+ *
+ * They act only on an lm75b created with test-hooks=on; on any other
+ * device every request returns LM75B_TEST_REFUSED and changes nothing.
+ * The lm75b-testctl device exposes them to guest firmware.
+ */
+typedef enum LM75BTestStatus {
+    LM75B_TEST_OK = 0,          /* request accepted */
+    LM75B_TEST_REFUSED = 1,     /* test-hooks is off */
+    LM75B_TEST_INVALID = 2,     /* invalid argument */
+} LM75BTestStatus;
+
+/* Temperatures accepted by lm75b_test_set_temperature(), in m-degrees C */
+#define LM75B_TEST_TEMP_MIN     (-55000)
+#define LM75B_TEST_TEMP_MAX     125000
+#define LM75B_TEST_TEMP_STEP    125
+
+LM75BTestStatus lm75b_test_set_temperature(DeviceState *dev,
+                                           int64_t millicelsius);
+
 #endif
